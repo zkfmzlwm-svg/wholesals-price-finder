@@ -3,7 +3,7 @@
 여러 약품 도매 사이트에서 특정 제품의 최저가를 동시 검색하는 프로그램입니다.
 Windows 데스크탑 앱과 웹 버전(브라우저) 두 가지로 실행할 수 있습니다.
 
-## 현재 버전: v11.7
+## 현재 버전: v12.0
 
 ### 버전 정책
 - 기능 추가/변경 → 정수 버전업 (예: 1.0 → 2.0)
@@ -172,7 +172,7 @@ Windows 데스크탑 앱과 웹 버전(브라우저) 두 가지로 실행할 수
 ### 데스크탑 앱
 ```bash
 pip install -r requirements.txt
-python wholesale_price_finder_v11.7.py
+python wholesale_price_finder_v12.0.py
 ```
 
 ### 웹 버전 (브라우저)
@@ -202,10 +202,14 @@ python web/server.py          # http://127.0.0.1:8000 이 자동으로 열림
 ## exe 변환
 ```bash
 pip install pyinstaller
-pyinstaller --onefile --windowed wholesale_price_finder_v11.7.py
+pyinstaller --onefile --windowed wholesale_price_finder_v12.0.py
 ```
 
 ## 변경 이력
+- v12.0 — 계정 목록 내보내기/가져오기(다른 PC로 이식). 사이트 관리 탭의 "📤 계정 내보내기"로 저장된 아이디·비밀번호를
+  사용자가 정한 암호로 암호화한 `.wpfcred` 파일을 만들고(scrypt + AES-256-GCM), 다른 PC에서 "📥 계정 가져오기"로
+  파일과 같은 암호를 입력하면 그 PC에 저장됩니다. 암호가 틀리면 오류 표시, 이미 다른 계정이 있는 사이트는 덮어쓸지 확인,
+  이 PC에 없는 사용자 추가 사이트는 사이트째 추가. `cryptography` 패키지가 필요합니다.
 - v11.7 — 비밀번호가 한글로 저장되는 문제 대응. 한/영 키가 한글 상태에서 입력된 비밀번호를 저장할 때 영문 변환을
   제안하고, 로그인 설정 창에 "비밀번호 표시" 추가, 로그인 테스트 실패 시 한글 섞인 비밀번호를 안내. 동성몰 로그인에 브라우저와 같은 X-CSRF-Token 헤더 추가.
 - v11.6 — 사이트 추가: GC 프리미온(premion.gccorp.com). 모든 API 요청·응답이 AES로 암호화되는 구조라
