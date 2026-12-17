@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-도매 최저가 비교 프로그램 v11.7 — Windows GUI
+도매 최저가 비교 프로그램 v12.0 — Windows GUI
 =============================================
 tkinter 기반 데스크탑 프로그램. 파이썬만 설치되어 있으면 별도 설치 없이 실행 가능.
-PyInstaller로 exe 변환 가능: pyinstaller --onefile --windowed wholesale_price_finder_v11.7.py
+PyInstaller로 exe 변환 가능: pyinstaller --onefile --windowed wholesale_price_finder_v12.0.py
 
 필요 패키지:
   pip install aiohttp beautifulsoup4
-  pip install cryptography   (선택 — 비밀번호 강력 암호화. GC 프리미온 검색엔 필수)
+  pip install cryptography   (선택 — 비밀번호 강력 암호화. GC 프리미온 검색·계정 내보내기/가져오기엔 필수)
   pip install pillow         (선택 — 결과창 JPEG 이미지 표시. 없으면 PNG/GIF만 표시)
 
 버전 정책 (v1.0부터 적용):
@@ -15,6 +15,13 @@ PyInstaller로 exe 변환 가능: pyinstaller --onefile --windowed wholesale_pri
   - 사이트 추가     → 소수점 버전업 (예: 1.0 → 1.1)
 
 변경 이력:
+  v12.0 — 계정 목록 내보내기/가져오기(다른 PC로 이식). 사이트 관리 탭에 "📤 계정 내보내기"·
+         "📥 계정 가져오기" 버튼 추가. 저장된 비밀번호는 PC별 키 파일(~/.wholesale_finder_key)로
+         암호화돼 config.json만 옮기면 풀리지 않으므로, 내보낼 때 사용자가 정한 암호로 다시
+         암호화한 .wpfcred 파일을 만든다(scrypt 키 유도 + AES-256-GCM). 가져올 때 같은 암호를
+         입력하면 복호화해 이 PC의 키로 다시 암호화해 저장. 암호가 틀리면 오류 표시. 사이트는
+         내장 ID → 이름 순으로 매칭, 이미 계정이 있는 사이트는 덮어쓸지 묻고, 이 PC에 없는
+         사용자 추가 사이트는 사이트 설정째 추가.
   v11.7 — 비밀번호가 한글로 저장되는 문제 대응(팜페이몰 "비밀번호가 일치하지 않습니다" 등). Tk 입력칸은
          한/영 키가 한글 상태면 "qwer"를 "ㅂㅈㄷㄱ"로 받는데 ● 표시라 보이지 않음. 저장 시 한글이
          섞였으면 두벌식 기준 영문 변환을 제안, 로그인 설정 창에 "비밀번호 표시" 추가, 로그인
@@ -431,7 +438,7 @@ PyInstaller로 exe 변환 가능: pyinstaller --onefile --windowed wholesale_pri
          내장(builtin) 표시 소실, 미사용 import 제거.
 """
 
-__version__ = "11.7"
+__version__ = "12.0"
 
 # ═══════════════════════════════════════════════════════════════
 # 표준 라이브러리
@@ -777,6 +784,160 @@ def password_missing_message(site: dict, site_name: str) -> str:
                 f"(다른 PC에서 옮긴 설정이거나 암호화 키 파일이 바뀜). "
                 f"사이트 설정에서 비밀번호를 다시 입력하세요.")
     return f"'{site_name}' 비밀번호 미설정"
+
+
+# ── 계정 목록 내보내기/가져오기 (v12.0) ──
+# 파일 형식(JSON): {"format": "WPF-CRED", "v": 1, "kdf": "scrypt", "n","r","p",
+#   "salt", "nonce", "data"(base64)} — data = AES-256-GCM(scrypt(암호, salt), 계정 JSON)
+# 계정 JSON: {"exported_at", "app_version", "accounts": [{"builtin_id", "name", "base_url",
+#   "username", "password", "site"(사용자 추가 사이트만 — 비밀번호 뺀 사이트 설정)}]}
+CRED_EXPORT_FORMAT = "WPF-CRED"
+CRED_EXPORT_EXT = ".wpfcred"
+_SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2 ** 15, 8, 1
+
+
+class CredentialTransferError(Exception):
+    pass
+
+
+def _transfer_crypto():
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+        from cryptography.exceptions import InvalidTag
+    except ImportError:
+        raise CredentialTransferError(
+            "cryptography 패키지가 필요합니다.\n명령 프롬프트에서: pip install cryptography")
+    return AESGCM, Scrypt, InvalidTag
+
+
+def _derive_transfer_key(passphrase: str, salt: bytes, n: int, r: int, p: int) -> bytes:
+    _, Scrypt, _ = _transfer_crypto()
+    return Scrypt(salt=salt, length=32, n=n, r=r, p=p).derive(passphrase.encode("utf-8"))
+
+
+def collect_export_accounts(config: dict) -> list:
+    """아이디가 저장된 사이트의 계정(평문 비밀번호 포함) 목록."""
+    import copy
+    accounts = []
+    for site in config.get("sites", []):
+        creds = site.get("credentials", {})
+        username = creds.get("username", "")
+        if not username:
+            continue
+        acc = {
+            "builtin_id": site.get("builtin_id", ""),
+            "name": site.get("name", ""),
+            "base_url": site.get("base_url", ""),
+            "username": username,
+            "password": get_site_password(site),
+        }
+        if not site.get("builtin_id"):
+            s = copy.deepcopy(site)
+            s["credentials"] = {"username": "", "password_encrypted": ""}
+            acc["site"] = s
+        accounts.append(acc)
+    return accounts
+
+
+def encrypt_accounts(accounts: list, passphrase: str) -> bytes:
+    import os
+    AESGCM, _, _ = _transfer_crypto()
+    salt, nonce = os.urandom(16), os.urandom(12)
+    key = _derive_transfer_key(passphrase, salt, _SCRYPT_N, _SCRYPT_R, _SCRYPT_P)
+    plain = json.dumps({"exported_at": datetime.now().isoformat(timespec="seconds"),
+                        "app_version": __version__, "accounts": accounts},
+                       ensure_ascii=False).encode("utf-8")
+    aad = CRED_EXPORT_FORMAT.encode()
+    ct = AESGCM(key).encrypt(nonce, plain, aad)
+    b64 = lambda b: base64.b64encode(b).decode()
+    return json.dumps({"format": CRED_EXPORT_FORMAT, "v": 1, "kdf": "scrypt",
+                       "n": _SCRYPT_N, "r": _SCRYPT_R, "p": _SCRYPT_P,
+                       "salt": b64(salt), "nonce": b64(nonce), "data": b64(ct)},
+                      indent=1).encode("utf-8")
+
+
+def decrypt_accounts(blob: bytes, passphrase: str) -> dict:
+    AESGCM, _, InvalidTag = _transfer_crypto()
+    try:
+        env = json.loads(blob.decode("utf-8"))
+        if env.get("format") != CRED_EXPORT_FORMAT:
+            raise ValueError
+        n, r, p = int(env["n"]), int(env["r"]), int(env["p"])
+        if not (2 ** 10 <= n <= 2 ** 20 and 1 <= r <= 32 and 1 <= p <= 16):
+            raise ValueError
+        salt = base64.b64decode(env["salt"])
+        nonce = base64.b64decode(env["nonce"])
+        ct = base64.b64decode(env["data"])
+    except Exception:
+        raise CredentialTransferError("계정 내보내기 파일이 아니거나 파일이 손상되었습니다.")
+    key = _derive_transfer_key(passphrase, salt, n, r, p)
+    try:
+        plain = AESGCM(key).decrypt(nonce, ct, CRED_EXPORT_FORMAT.encode())
+    except InvalidTag:
+        raise CredentialTransferError("암호가 틀렸습니다. (또는 파일이 손상됨)")
+    data = json.loads(plain.decode("utf-8"))
+    if not isinstance(data.get("accounts"), list):
+        raise CredentialTransferError("파일 내용이 올바르지 않습니다.")
+    return data
+
+
+def _match_site(config: dict, acc: dict) -> Optional[dict]:
+    sites = config.get("sites", [])
+    if acc.get("builtin_id"):
+        for s in sites:
+            if s.get("builtin_id") == acc["builtin_id"]:
+                return s
+    for s in sites:
+        if s.get("name") == acc.get("name") and not (s.get("builtin_id") and acc.get("builtin_id")):
+            return s
+    return None
+
+
+def plan_import(config: dict, accounts: list) -> dict:
+    """가져오기 분류: new(계정 없는 기존 사이트), same(이미 동일), conflict(다른 계정 있음),
+    add_site(이 PC에 없는 사용자 사이트), missing(매칭 불가)."""
+    plan = {"new": [], "same": [], "conflict": [], "add_site": [], "missing": []}
+    for acc in accounts:
+        if not acc.get("username"):
+            continue
+        site = _match_site(config, acc)
+        if site is None:
+            plan["add_site" if acc.get("site") else "missing"].append((None, acc))
+            continue
+        cur_user = site.get("credentials", {}).get("username", "")
+        cur_pw = get_site_password(site)
+        if not cur_user and not site.get("credentials", {}).get("password_encrypted"):
+            plan["new"].append((site, acc))
+        elif cur_user == acc["username"] and cur_pw == (acc.get("password") or "").strip():
+            plan["same"].append((site, acc))
+        else:
+            plan["conflict"].append((site, acc))
+    return plan
+
+
+def apply_import(config: dict, plan: dict, overwrite: bool) -> int:
+    """계획대로 config에 반영(이 PC 키로 다시 암호화). 반영한 계정 수 반환."""
+    import copy
+    def put(site, acc):
+        creds = site.setdefault("credentials", {})
+        creds["username"] = acc["username"]
+        pw = (acc.get("password") or "").strip()
+        creds["password_encrypted"] = cred_mgr.encrypt(pw) if pw else ""
+        site["requires_login"] = True
+    count = 0
+    targets = plan["new"] + (plan["conflict"] if overwrite else [])
+    for site, acc in targets:
+        put(site, acc)
+        count += 1
+    for _, acc in plan["add_site"]:
+        site = copy.deepcopy(acc["site"])
+        site.pop("builtin_id", None)
+        site.pop("builtin", None)
+        put(site, acc)
+        config.setdefault("sites", []).append(site)
+        count += 1
+    return count
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -5646,6 +5807,8 @@ class App(tk.Tk):
         ttk.Button(toolbar, text="✏️ 수정", style="Flat.TButton", command=self._edit_site).pack(side="left", padx=(0, 8))
         ttk.Button(toolbar, text="🔑 로그인 설정", style="Flat.TButton", command=self._edit_credentials).pack(side="left", padx=(0, 8))
         ttk.Button(toolbar, text="🔌 로그인 테스트", style="Flat.TButton", command=self._test_login).pack(side="left", padx=(0, 8))
+        ttk.Button(toolbar, text="📤 계정 내보내기", style="Flat.TButton", command=self._export_accounts).pack(side="left", padx=(0, 8))
+        ttk.Button(toolbar, text="📥 계정 가져오기", style="Flat.TButton", command=self._import_accounts).pack(side="left", padx=(0, 8))
         ttk.Button(toolbar, text="🗑️ 삭제", style="Danger.TButton", command=self._delete_site).pack(side="right")
         ttk.Button(toolbar, text="📥 데모 불러오기", style="Flat.TButton", command=self._load_demo).pack(side="right", padx=(0, 8))
 
@@ -6465,6 +6628,106 @@ class App(tk.Tk):
         else:
             messagebox.showwarning(title, msg)
 
+    # ──────── 계정 내보내기/가져오기 (v12.0) ────────
+    def _export_accounts(self):
+        from tkinter import filedialog
+        accounts = collect_export_accounts(self.config_data)
+        if not accounts:
+            messagebox.showinfo("알림", "내보낼 계정이 없습니다.\n'🔑 로그인 설정'으로 먼저 계정을 저장하세요.")
+            return
+        unreadable = [a["name"] for a in accounts if not a["password"]]
+        if unreadable and not messagebox.askyesno(
+                "확인", "다음 사이트는 저장된 비밀번호를 읽을 수 없어 아이디만 내보냅니다:\n"
+                + ", ".join(unreadable) + "\n\n계속할까요?"):
+            return
+        dlg = TransferPasswordDialog(self, "📤 계정 내보내기",
+                                     f"계정 {len(accounts)}개를 암호화해 파일로 저장합니다.\n"
+                                     "다른 PC에서 가져올 때 이 암호가 필요합니다.", confirm=True)
+        pw = dlg.result
+        if not pw:
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self, title="계정 파일 저장", defaultextension=CRED_EXPORT_EXT,
+            initialfile=f"도매계정_{datetime.now():%Y%m%d}{CRED_EXPORT_EXT}",
+            filetypes=[("계정 파일", "*" + CRED_EXPORT_EXT), ("모든 파일", "*.*")])
+        if not path:
+            return
+        try:
+            self.config(cursor="watch"); self.update_idletasks()
+            blob = encrypt_accounts(accounts, pw)
+            Path(path).write_bytes(blob)
+        except CredentialTransferError as ex:
+            messagebox.showerror("내보내기 실패", str(ex)); return
+        except Exception as ex:
+            messagebox.showerror("내보내기 실패", f"{type(ex).__name__}: {ex}"); return
+        finally:
+            self.config(cursor="")
+        messagebox.showinfo("내보내기 완료",
+                            f"계정 {len(accounts)}개를 저장했습니다.\n{path}\n\n"
+                            "다른 PC에서 '📥 계정 가져오기'로 이 파일과 암호를 입력하세요.\n"
+                            "암호를 잊으면 파일을 열 수 없습니다.")
+
+    def _import_accounts(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(
+            parent=self, title="계정 파일 열기",
+            filetypes=[("계정 파일", "*" + CRED_EXPORT_EXT), ("모든 파일", "*.*")])
+        if not path:
+            return
+        try:
+            blob = Path(path).read_bytes()
+        except Exception as ex:
+            messagebox.showerror("가져오기 실패", f"파일을 읽을 수 없습니다: {ex}"); return
+        while True:
+            pw = TransferPasswordDialog(self, "📥 계정 가져오기",
+                                        "내보낼 때 설정한 암호를 입력하세요.").result
+            if not pw:
+                return
+            try:
+                self.config(cursor="watch"); self.update_idletasks()
+                data = decrypt_accounts(blob, pw)
+                break
+            except CredentialTransferError as ex:
+                if "암호가 틀렸" in str(ex):
+                    if messagebox.askretrycancel("가져오기 실패", str(ex)):
+                        continue
+                    return
+                messagebox.showerror("가져오기 실패", str(ex)); return
+            finally:
+                self.config(cursor="")
+
+        plan = plan_import(self.config_data, data["accounts"])
+        overwrite = False
+        if plan["conflict"]:
+            lines = [f"• {s.get('name')}: {s.get('credentials', {}).get('username', '')} → {a['username']}"
+                     for s, a in plan["conflict"]]
+            ans = messagebox.askyesnocancel(
+                "기존 계정과 다름",
+                "다음 사이트는 이 PC에 이미 다른 계정(또는 비밀번호)이 저장돼 있습니다:\n"
+                + "\n".join(lines) + "\n\n예: 가져온 계정으로 덮어쓰기\n"
+                "아니오: 이 사이트들은 기존 계정 유지\n취소: 가져오기 중단")
+            if ans is None:
+                return
+            overwrite = ans
+        count = apply_import(self.config_data, plan, overwrite)
+        if count:
+            save_config(self.config_data)
+            self._refresh_site_list()
+        msg = [f"반영: {count}개"]
+        if plan["same"]:
+            msg.append(f"이미 같음: {len(plan['same'])}개")
+        if plan["conflict"] and not overwrite:
+            msg.append(f"기존 유지: {len(plan['conflict'])}개")
+        if plan["add_site"]:
+            msg.append("새로 추가한 사이트: " + ", ".join(a["name"] for _, a in plan["add_site"]))
+        if plan["missing"]:
+            msg.append("이 PC에 없는 사이트(건너뜀): " + ", ".join(a["name"] for _, a in plan["missing"]))
+        no_pw = [a["name"] for _, a in plan["new"] + plan["add_site"] + (plan["conflict"] if overwrite else [])
+                 if not a.get("password")]
+        if no_pw:
+            msg.append("비밀번호 없이 아이디만 가져옴: " + ", ".join(no_pw))
+        messagebox.showinfo("가져오기 완료", "\n".join(msg) + f"\n\n(원본 내보내기: {data.get('exported_at', '?')})")
+
     def _load_demo(self):
         import copy
         if self.config_data.get("sites") and not messagebox.askyesno("확인", "사용자 추가 사이트를 제거하고 데모를 불러올까요?\n(내장 사이트는 유지됩니다)"):
@@ -6765,6 +7028,64 @@ class CredentialDialog(tk.Toplevel):
         save_config(self.parent.config_data)
         self.parent._refresh_site_list()
         messagebox.showinfo("저장 완료", f"'{site['name']}' 로그인 정보가 저장되었습니다.\n암호화: {cred_mgr.method}", parent=self)
+        self.destroy()
+
+
+class TransferPasswordDialog(tk.Toplevel):
+    """계정 내보내기/가져오기 암호 입력 (v12.0). result: 입력한 암호 또는 None."""
+    MIN_LEN = 4
+
+    def __init__(self, parent, title: str, message: str, confirm: bool = False):
+        super().__init__(parent)
+        self.result = None
+        self.confirm = confirm
+        self.title(title)
+        self.configure(bg=App.BG)
+        self.resizable(False, False)
+        self.transient(parent)
+
+        c = tk.Frame(self, bg=App.BG, padx=25, pady=20)
+        c.pack(fill="both", expand=True)
+        tk.Label(c, text=message, bg=App.BG, fg=App.TEXT, justify="left",
+                 font=("맑은 고딕", 10)).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
+        entry_kw = dict(show="●", width=26, bg=App.ENTRY_BG, fg=App.TEXT, insertbackground=App.TEXT,
+                        relief="flat", font=("맑은 고딕", 11))
+        tk.Label(c, text="암호", bg=App.BG, fg=App.TEXT, font=("맑은 고딕", 10)).grid(row=1, column=0, sticky="w", pady=5)
+        self.pw_var = tk.StringVar()
+        self.entries = [tk.Entry(c, textvariable=self.pw_var, **entry_kw)]
+        self.entries[0].grid(row=1, column=1, padx=10, ipady=4)
+        self.pw2_var = tk.StringVar()
+        if confirm:
+            tk.Label(c, text="암호 확인", bg=App.BG, fg=App.TEXT, font=("맑은 고딕", 10)).grid(row=2, column=0, sticky="w", pady=5)
+            self.entries.append(tk.Entry(c, textvariable=self.pw2_var, **entry_kw))
+            self.entries[1].grid(row=2, column=1, padx=10, ipady=4)
+        self.show_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(c, text="암호 표시", variable=self.show_var, command=self._toggle_show,
+                       bg=App.BG, fg=App.TEXT2, selectcolor=App.ENTRY_BG, activebackground=App.BG,
+                       font=("맑은 고딕", 8)).grid(row=3, column=1, sticky="w", padx=10)
+        btn_f = tk.Frame(c, bg=App.BG)
+        btn_f.grid(row=4, column=0, columnspan=2, pady=(12, 0))
+        ttk.Button(btn_f, text="확인", style="Green.TButton", command=self._ok).pack(side="left", padx=(0, 10))
+        ttk.Button(btn_f, text="취소", style="Flat.TButton", command=self.destroy).pack(side="left")
+        self.bind("<Return>", lambda e: self._ok())
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.entries[0].focus_set()
+        self.grab_set()
+        self.wait_window()
+
+    def _toggle_show(self):
+        for e in self.entries:
+            e.configure(show="" if self.show_var.get() else "●")
+
+    def _ok(self):
+        pw = self.pw_var.get()
+        if len(pw) < self.MIN_LEN:
+            messagebox.showwarning("암호", f"암호를 {self.MIN_LEN}자 이상 입력하세요.", parent=self)
+            return
+        if self.confirm and pw != self.pw2_var.get():
+            messagebox.showwarning("암호", "암호 확인이 일치하지 않습니다.", parent=self)
+            return
+        self.result = pw
         self.destroy()
 
 
