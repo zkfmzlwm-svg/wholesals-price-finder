@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-도매 최저가 비교 프로그램 v12.0 — Windows GUI
+도매 최저가 비교 프로그램 v12.1 — Windows GUI
 =============================================
 tkinter 기반 데스크탑 프로그램. 파이썬만 설치되어 있으면 별도 설치 없이 실행 가능.
-PyInstaller로 exe 변환 가능: pyinstaller --onefile --windowed wholesale_price_finder_v12.0.py
+PyInstaller로 exe 변환 가능: pyinstaller --onefile --windowed wholesale_price_finder_v12.1.py
 
 필요 패키지:
   pip install aiohttp beautifulsoup4
@@ -15,6 +15,12 @@ PyInstaller로 exe 변환 가능: pyinstaller --onefile --windowed wholesale_pri
   - 사이트 추가     → 소수점 버전업 (예: 1.0 → 1.1)
 
 변경 이력:
+  v12.1 — 서울약사신협 검색이 가끔 0건으로 나오던 문제 수정. 이 사이트는 검색어를 상품명에
+         글자 그대로(부분일치) 찾아서 "아로나민 골드"·"비타민 C"·"타이레놀500"처럼 띄어쓰기나
+         중간 글자가 다르면 0건이었음(실측, 붙여 쓰면 정상). 사이트가 %를 와일드카드로 받는 것을
+         확인해, 공백·하이픈·점·슬래시와 한글↔숫자 경계를 %로 바꿔 보냄("타이레놀 500"→
+         "타이레놀%500"). 로그인 세션이 없을 때 사이트가 alert('로그인이 필요합니다')만 돌려주던
+         응답을 "0건" 대신 로그인 오류로 표시.
   v12.0 — 계정 목록 내보내기/가져오기(다른 PC로 이식). 사이트 관리 탭에 "📤 계정 내보내기"·
          "📥 계정 가져오기" 버튼 추가. 저장된 비밀번호는 PC별 키 파일(~/.wholesale_finder_key)로
          암호화돼 config.json만 옮기면 풀리지 않으므로, 내보낼 때 사용자가 정한 암호로 다시
@@ -438,7 +444,7 @@ PyInstaller로 exe 변환 가능: pyinstaller --onefile --windowed wholesale_pri
          내장(builtin) 표시 소실, 미사용 import 제거.
 """
 
-__version__ = "12.0"
+__version__ = "12.1"
 
 # ═══════════════════════════════════════════════════════════════
 # 표준 라이브러리
@@ -3044,11 +3050,20 @@ class CupharmCrawler(BaseCrawler):
     async def verify_login(self) -> bool:
         return self.logged_in
 
+    @staticmethod
+    def _like_query(query: str) -> str:
+        """검색어 → 사이트 검색어 (v12.1). cupharm.kr은 상품명 부분일치(SQL LIKE)라
+        "아로나민 골드"·"비타민 C"·"타이레놀500"은 0건, "아로나민%골드"·"타이레놀%500"은
+        정상(2026-12 실측). 공백·구분 기호와 한글↔숫자 경계를 % 와일드카드로 바꾼다."""
+        q = re.sub(r"[\s\-./·,]+", "%", query.strip())
+        q = re.sub(r"(?<=[가-힣])(?=\d)|(?<=\d)(?=[가-힣])", "%", q)
+        return re.sub(r"%+", "%", q).strip("%") or query.strip()
+
     async def search(self, query: str, max_results: int = 10) -> list:
         await self._ensure_session()
 
         params = {
-            "s_c11_med_nm":   query,
+            "s_c11_med_nm":   self._like_query(query),
             "s_w11_mk_ven_nm": "",
             "s_w11_med_cd":   "",
             "s_w11_ven_cd":   "13528",
@@ -3063,6 +3078,10 @@ class CupharmCrawler(BaseCrawler):
 
         async with self.session.get(search_url, headers={**self._headers, "Referer": self.BASE}) as resp:
             html = self._decode(await resp.read())
+
+        # 세션이 없으면 HTTP 200 + alert('로그인이 필요합니다')만 옴 (v12.1 — 예전엔 "0건"으로 보였음)
+        if "로그인이 필요" in html and "fun_old_list" not in html:
+            raise LoginError(f"'{self.site_name}' 로그인 세션이 끊겼습니다 — 다시 검색하거나 로그인 테스트를 해보세요")
 
         soup = BeautifulSoup(html, "html.parser")
         products = []
