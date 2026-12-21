@@ -3,7 +3,7 @@
 여러 약품 도매 사이트에서 특정 제품의 최저가를 동시 검색하는 프로그램입니다.
 Windows 데스크탑 앱과 웹 버전(브라우저) 두 가지로 실행할 수 있습니다.
 
-## 현재 버전: v12.0
+## 현재 버전: v12.1
 
 ### 버전 정책
 - 기능 추가/변경 → 정수 버전업 (예: 1.0 → 2.0)
@@ -172,7 +172,7 @@ Windows 데스크탑 앱과 웹 버전(브라우저) 두 가지로 실행할 수
 ### 데스크탑 앱
 ```bash
 pip install -r requirements.txt
-python wholesale_price_finder_v12.0.py
+python wholesale_price_finder_v12.1.py
 ```
 
 ### 웹 버전 (브라우저)
@@ -202,10 +202,13 @@ python web/server.py          # http://127.0.0.1:8000 이 자동으로 열림
 ## exe 변환
 ```bash
 pip install pyinstaller
-pyinstaller --onefile --windowed wholesale_price_finder_v12.0.py
+pyinstaller --onefile --windowed wholesale_price_finder_v12.1.py
 ```
 
 ## 변경 이력
+- v12.1 — 서울약사신협 검색이 가끔 0건으로 나오던 문제 수정. 이 사이트는 검색어를 상품명에 글자 그대로 찾아
+  "아로나민 골드"·"비타민 C"·"타이레놀500"처럼 띄어쓰기가 다르면 0건이었음. 공백·구분 기호와 한글↔숫자 경계를
+  사이트의 와일드카드(%)로 바꿔 보냄("타이레놀 500"→"타이레놀%500"). 로그인 세션이 끊긴 응답은 "0건" 대신 오류로 표시.
 - v12.0 — 계정 목록 내보내기/가져오기(다른 PC로 이식). 사이트 관리 탭의 "📤 계정 내보내기"로 저장된 아이디·비밀번호를
   사용자가 정한 암호로 암호화한 `.wpfcred` 파일을 만들고(scrypt + AES-256-GCM), 다른 PC에서 "📥 계정 가져오기"로
   파일과 같은 암호를 입력하면 그 PC에 저장됩니다. 암호가 틀리면 오류 표시, 이미 다른 계정이 있는 사이트는 덮어쓸지 확인,
