@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-도매 최저가 비교 프로그램 v12.1 — Windows GUI
+도매 최저가 비교 프로그램 v13.0 — Windows GUI
 =============================================
 tkinter 기반 데스크탑 프로그램. 파이썬만 설치되어 있으면 별도 설치 없이 실행 가능.
-PyInstaller로 exe 변환 가능: pyinstaller --onefile --windowed wholesale_price_finder_v12.1.py
+PyInstaller로 exe 변환 가능: pyinstaller --onefile --windowed wholesale_price_finder_v13.0.py
 
 필요 패키지:
   pip install aiohttp beautifulsoup4
@@ -15,6 +15,12 @@ PyInstaller로 exe 변환 가능: pyinstaller --onefile --windowed wholesale_pri
   - 사이트 추가     → 소수점 버전업 (예: 1.0 → 1.1)
 
 변경 이력:
+  v13.0 — 띄어쓰기 대체 검색(모든 사이트). 어떤 사이트가 0건이고 검색어에 띄어쓰기나 한글↔숫자
+         경계가 있으면 ① 붙여 쓴 검색어("아로나민 골드"→"아로나민골드"), ② 첫 단어로 검색한 뒤
+         나머지 단어가 상품명에 모두 들어간 것만 남기기("타이레놀 500"→"타이레놀" 검색 후 "500"
+         포함만) 순서로 한 번 더 찾는다. 결과가 있는 사이트는 요청을 더 보내지 않음. 대체 검색으로
+         찾은 사이트는 결과 요약에 "(재검색: …)"로 표시. 사이트마다 띄어쓰기 처리 방식이 달라
+         (서울약사신협은 글자 그대로 부분일치 — v12.1) 같은 검색어가 어떤 곳에서만 0건이 되던 문제 대응.
   v12.1 — 서울약사신협 검색이 가끔 0건으로 나오던 문제 수정. 이 사이트는 검색어를 상품명에
          글자 그대로(부분일치) 찾아서 "아로나민 골드"·"비타민 C"·"타이레놀500"처럼 띄어쓰기나
          중간 글자가 다르면 0건이었음(실측, 붙여 쓰면 정상). 사이트가 %를 와일드카드로 받는 것을
@@ -444,7 +450,7 @@ PyInstaller로 exe 변환 가능: pyinstaller --onefile --windowed wholesale_pri
          내장(builtin) 표시 소실, 미사용 import 제거.
 """
 
-__version__ = "12.1"
+__version__ = "13.0"
 
 # ═══════════════════════════════════════════════════════════════
 # 표준 라이브러리
@@ -575,6 +581,7 @@ class SearchResult:
     # 결과창 이미지용 (v9.0): 검색 세션 쿠키(Morsel 목록)와 첫 상품 원본(진단용)
     img_cookies: list = field(default_factory=list, repr=False)
     img_sample: str = field(default="", repr=False)
+    fallback_query: str = ""  # 0건이라 대체 검색어로 찾은 경우 그 검색어 (v13.0)
     def __post_init__(self):
         if not self.searched_at:
             self.searched_at = datetime.now().isoformat()
@@ -5292,6 +5299,34 @@ def create_crawler(sc):
     return GenericCrawler(sc)
 
 
+def _query_tokens(query: str) -> list:
+    """검색어 → 단어 목록 (v13.0). 공백·구분 기호와 한글↔숫자 경계에서 나눔.
+    예) "타이레놀 500" → ["타이레놀", "500"], "타이레놀500" → ["타이레놀", "500"]"""
+    q = re.sub(r"(?<=[가-힣])(?=\d)|(?<=\d)(?=[가-힣])", " ", query or "")
+    return [t for t in re.split(r"[\s\-./·,%]+", q) if t]
+
+
+def fallback_queries(query: str) -> list:
+    """0건일 때 다시 시도할 (검색어, 남길 단어 목록) 후보 (v13.0).
+    ① 붙여 쓴 검색어  ② 첫 단어(2글자 이상)로 검색 후 나머지 단어가 상품명에 다 있는 것만"""
+    tokens = _query_tokens(query)
+    if len(tokens) < 2:
+        return []
+    out = []
+    compact = "".join(tokens)
+    if compact != query.strip():
+        out.append((compact, []))
+    first = tokens[0]
+    if len(first) >= 2 and first != compact:
+        out.append((first, tokens[1:]))
+    return out
+
+
+def _name_has_all(name: str, words: list) -> bool:
+    n = re.sub(r"\s+", "", name or "").lower()
+    return all(w.lower() in n for w in words)
+
+
 async def search_site(sc, query, max_results):
     start = time.time(); crawler = None
     try:
@@ -5302,6 +5337,16 @@ async def search_site(sc, query, max_results):
         if has_username:
             await crawler.login()
         products = await crawler.search(query, max_results)
+        used_fallback = ""
+        if not products:
+            # v13.0: 띄어쓰기 처리 방식이 사이트마다 달라 0건이면 붙여 쓰기 → 첫 단어+필터로 재검색
+            for alt, must in fallback_queries(query):
+                found = await crawler.search(alt, max_results * 5 if must else max_results)
+                if must:
+                    found = [p for p in found if _name_has_all(p.name, must)]
+                if found:
+                    products, used_fallback = found[:max_results], alt
+                    break
         # 상대 주소 이미지를 상품 주소(없으면 사이트 주소) 기준 절대 주소로 (v9.0)
         for p in products:
             if p.image_url and not p.image_url.startswith("http"):
@@ -5309,7 +5354,8 @@ async def search_site(sc, query, max_results):
                 p.image_url = BaseCrawler.abs_img_url(p.image_url, base)
         cookies = [m for m in crawler.session.cookie_jar] if crawler.session else []
         return SearchResult(sc["name"], query, products, elapsed_sec=round(time.time()-start, 2),
-                            img_cookies=cookies, img_sample=crawler.img_sample)
+                            img_cookies=cookies, img_sample=crawler.img_sample,
+                            fallback_query=used_fallback)
     except Exception as e:
         return SearchResult(sc["name"], query, [], error=str(e), elapsed_sec=round(time.time()-start, 2))
     finally:
@@ -6003,7 +6049,8 @@ class App(tk.Tk):
                 site_summary.append(f"{r.site_name}:0건⚠")
             else:
                 self._all_products.extend(r.products)
-                site_summary.append(f"{r.site_name}:{len(r.products)}건")
+                note = f"(재검색: {r.fallback_query})" if r.fallback_query else ""
+                site_summary.append(f"{r.site_name}:{len(r.products)}건{note}")
             self._site_img_cookies[r.site_name] = r.img_cookies
             self._site_img_sample[r.site_name] = r.img_sample
         self.site_status_var.set("사이트별 결과  " + "  ·  ".join(site_summary))
