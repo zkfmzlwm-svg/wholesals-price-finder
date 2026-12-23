@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-도매 최저가 비교 프로그램 v13.0 — Windows GUI
+도매 최저가 비교 프로그램 v14.0 — Windows GUI
 =============================================
 tkinter 기반 데스크탑 프로그램. 파이썬만 설치되어 있으면 별도 설치 없이 실행 가능.
-PyInstaller로 exe 변환 가능: pyinstaller --onefile --windowed wholesale_price_finder_v13.0.py
+PyInstaller로 exe 변환 가능: pyinstaller --onefile --windowed wholesale_price_finder_v14.0.py
 
 필요 패키지:
   pip install aiohttp beautifulsoup4
@@ -15,6 +15,12 @@ PyInstaller로 exe 변환 가능: pyinstaller --onefile --windowed wholesale_pri
   - 사이트 추가     → 소수점 버전업 (예: 1.0 → 1.1)
 
 변경 이력:
+  v14.0 — 검색 결과 표를 사진/품명/용량/가격/가격·단위/플랫폼/품절여부 7열로 정리. 용량은
+         포장당 개수·부피만("10정", "100ml", "10T*10"은 "100정") 표시하고 함량(650mg 등)은 품명에
+         표시. 사이트가 주는 규격을 먼저 쓰고, 규격이 따로 없는 사이트(서울약사신협·팜스트리트·
+         동아DAPmall 등)는 상품명에서 찾음. 가격/단위 = 가격 ÷ 용량("₩235/정", "₩54/ml"), 용량을
+         모르거나 "10정+2정"처럼 불확실하면 "-". 검색·즐겨찾기·이미지 찾기는 원래 상품명 그대로.
+         품절 행은 회색 글자. 순번·제조사 열은 표에서 뺌. 용량·가격/단위 열은 숫자 크기대로 정렬.
   v13.0 — 띄어쓰기 대체 검색(모든 사이트). 어떤 사이트가 0건이고 검색어에 띄어쓰기나 한글↔숫자
          경계가 있으면 ① 붙여 쓴 검색어("아로나민 골드"→"아로나민골드"), ② 첫 단어로 검색한 뒤
          나머지 단어가 상품명에 모두 들어간 것만 남기기("타이레놀 500"→"타이레놀" 검색 후 "500"
@@ -450,7 +456,7 @@ PyInstaller로 exe 변환 가능: pyinstaller --onefile --windowed wholesale_pri
          내장(builtin) 표시 소실, 미사용 import 제거.
 """
 
-__version__ = "13.0"
+__version__ = "14.0"
 
 # ═══════════════════════════════════════════════════════════════
 # 표준 라이브러리
@@ -5410,6 +5416,147 @@ def name_match_score(a: str, b: str) -> float:
     return 0.0
 
 
+# ── 결과 표의 품명/용량/단위당 가격 (v14.0) ──
+# 함량(mg 등)은 품명에 남기고, 용량은 포장당 개수·부피만 다룸
+_STRENGTH_UNITS = r"mg|mcg|㎎|㎍|μg|iu|밀리그램|밀리그람|마이크로그램|마이크로그람|%"
+_MEASURE_UNITS = {  # 부피·무게: (표시 단위, 배수)
+    "ml": ("ml", 1), "㎖": ("ml", 1), "cc": ("ml", 1), "밀리리터": ("ml", 1), "밀리": ("ml", 1),
+    "l": ("ml", 1000), "ℓ": ("ml", 1000), "리터": ("ml", 1000),
+    "g": ("g", 1), "그램": ("g", 1), "그람": ("g", 1), "kg": ("g", 1000),
+}
+_DOSE_UNITS = {  # 낱개로 세는 단위
+    "정": "정", "정입": "정", "t": "정", "tab": "정", "캡슐": "캡슐", "캅셀": "캡슐", "c": "캡슐",
+    "cap": "캡슐", "caps": "캡슐", "포": "포", "포입": "포", "p": "P", "pcs": "개", "매": "매", "매입": "매",
+    "환": "환", "앰플": "앰플", "바이알": "바이알", "켤레": "켤레", "롤": "롤",
+}
+_BOX_UNITS = {  # 용기·묶음 단위 — 다른 단위가 없을 때만 개수로 씀
+    "개": "개", "개입": "개", "ea": "개", "병": "병", "통": "통", "관": "관", "튜브": "튜브",
+    "팩": "팩", "박스": "박스", "box": "박스",
+}
+_ALL_UNITS = "|".join([_STRENGTH_UNITS] + sorted((*_MEASURE_UNITS, *_DOSE_UNITS, *_BOX_UNITS),
+                                                 key=len, reverse=True))
+_QTY_ONE = r"\d[\d,]*(?:\.\d+)?\s*(?:" + _ALL_UNITS + r")(?![a-z가-힣])"
+# 수량 하나 또는 곱·나눗셈으로 이어진 수량("30ml x 5병", "10T*10", "5mg/100mg", "30정/병").
+# 앞이 영문·숫자면 제외 — "비타민B12정", "큐텐Q10캡슐"의 숫자는 용량이 아님
+_QTY_RE = re.compile(r"(?<![a-z\d.,])" + _QTY_ONE +
+                     r"(?:\s*[x×*/]\s*(?:" + _QTY_ONE + r"|\d+(?![\da-z가-힣.])))*"
+                     r"(?:\s*/\s*(?:" + "|".join(_BOX_UNITS) + r")(?![a-z가-힣]))?", re.I)
+_PART_RE = re.compile(r"([x×*/]?)\s*(\d[\d,]*(?:\.\d+)?)\s*(" + _ALL_UNITS + r")?(?![a-z가-힣])", re.I)
+_STRENGTH_UNIT_RE = re.compile(_STRENGTH_UNITS, re.I)
+
+
+@dataclass
+class _Qty:
+    """글자에서 찾은 수량 하나. total·unit은 포장 수량(함량뿐이면 total 0), rest는 함께 적힌 함량"""
+    start: int
+    end: int
+    total: float = 0
+    unit: str = ""
+    label: str = ""
+    rank: int = 9        # 0 낱개 / 1 부피·무게 / 2 용기 / 3 "1개"·"1박스" / 9 포장 수량 아님
+    rest: str = ""
+    bonus: bool = False  # "10정+2정"처럼 덤이 붙어 전체 개수가 불확실
+
+
+def _parse_quantity(text: str, m) -> _Qty:
+    parts = [(op, float(n.replace(",", "")), (u or "").lower(), (n + (u or "")))
+             for op, n, u in _PART_RE.findall(m.group())]
+    q = _Qty(m.start(), m.end())
+    strength = [x for x in parts if _STRENGTH_UNIT_RE.fullmatch(x[2])]
+    dose = [x for x in parts if x[2] in _DOSE_UNITS]
+    measure = [x for x in parts if x[2] in _MEASURE_UNITS]
+    box = [x for x in parts if x[2] in _BOX_UNITS]
+    if dose:
+        first, unit, scale, q.rank = dose[0], _DOSE_UNITS[dose[0][2]], 1, 0
+        q.rest = "/".join(x[3] for x in strength + measure)   # "2g*80T"의 2g은 1정 함량
+        skip = strength + measure
+    elif strength:                                            # "500mg", "5mg/100mg", "200mg/5ml"
+        q.rest = m.group().strip()
+        return q
+    elif measure:
+        first, q.rank, skip = measure[0], 1, []
+        unit, scale = _MEASURE_UNITS[first[2]]
+    else:
+        first, unit, scale, q.rank, skip = box[0], _BOX_UNITS[box[0][2]], 1, 2, []
+    total, multiplied = scale, False
+    for x in parts:
+        if x in skip or (x[0] == "/" and x is not first):     # "30정/1병"의 1병은 곱하지 않음
+            continue
+        total *= x[1]
+        multiplied = multiplied or (x is not first and x[1] != 1)
+    q.total, q.unit = total, unit
+    q.label = f"{total:,g}{unit}" if multiplied and total < 1e6 else first[3]
+    if q.rank in (0, 2) and total == 1:
+        q.rank = 3
+    q.bonus = bool(re.match(r"\s*\+\s*\d", text[m.end():]) or re.search(r"\d\S*\s*\+\s*$", text[:m.start()]))
+    return q
+
+
+def _find_quantities(text: str) -> list:
+    """글자에서 수량을 나온 순서대로 찾음. "오메가3정"처럼 한글에 바로 붙은 한 자리 숫자는 이름으로 봄"""
+    return [_parse_quantity(text, m) for m in _QTY_RE.finditer(text)
+            if not (re.fullmatch(r"\d\s*(?:정|캡슐|캅셀|t|c|p)", m.group(), re.I)
+                    and re.search(r"[가-힣]$", text[:m.start()]))]
+
+
+def _strength_key(text: str) -> str:
+    t = re.sub(r"[\s,]+", "", text.lower())
+    t = re.sub(r"밀리그[램람]|㎎", "mg", t)
+    return re.sub(r"마이크로그[램람]|㎍|μg", "mcg", t)
+
+
+def split_name_spec(p: Product) -> tuple:
+    """상품을 결과 표의 (품명, 용량, 단위당 가격)으로 나눔. 모르는 값은 "-".
+    용량은 포장당 개수·부피만("10정", "100ml", "10T*10"→"100정"), 함량(650mg 등)은 품명에 표시.
+    사이트가 준 규격(unit_price, 없으면 extra_info["규격"])을 먼저 보고 없으면 상품명에서 찾음."""
+    name = re.sub(r"\s+", " ", p.name or "").strip()
+    spec = re.sub(r"\s+", " ", str(p.unit_price or p.extra_info.get("규격") or "")).strip()
+    in_name, in_spec = _find_quantities(name), _find_quantities(spec)
+    packs = [q for q in in_spec + in_name if q.total > 0]
+    pack = min(packs, key=lambda q: q.rank) if packs else None
+
+    # 품명: 용량 열로 옮긴 수량을 빼고, 함량은 한 번만 남김
+    out, pos, seen = [], 0, set()
+    for q in in_name:
+        text = name[q.start:q.end]
+        same = pack and not q.bonus and (q.total, q.unit) == (pack.total, pack.unit)
+        if same or (pack and q.rank == 3 and pack.rank < 3):
+            text = q.rest
+        if q.rest:
+            key = _strength_key(q.rest)
+            if key in seen:
+                text = "" if text == q.rest else text
+            seen.add(key)
+        out += [name[pos:q.start], text]
+        pos = q.end
+    title = "".join(out) + name[pos:]
+    if pack:
+        title = re.sub(r"\(\s*(?:" + "|".join(_BOX_UNITS) + r")\s*\)", "", title, flags=re.I)
+    for _ in range(3):  # 수량을 빼고 남은 빈 괄호 "(200mg())"
+        title = re.sub(r"\(\s*[/,*]?\s*\)|\[\s*\]", "", title)
+    title = re.sub(r"\s+", " ", title)
+    title = re.sub(r"\(\s+", "(", re.sub(r"\s+\)", ")", title)).strip(" /,-*")
+    if not re.search(r"[a-z가-힣]", title, re.I):
+        title = name
+    for q in in_spec:  # 규격에만 적힌 함량은 품명 뒤에 붙임
+        if q.rest and _strength_key(q.rest) not in _strength_key(title):
+            title += f" {q.rest}"
+
+    if not pack:
+        return title, "-", "-"
+    per = "-"
+    if p.price > 0 and not pack.bonus:
+        v = p.price / pack.total
+        per = f"₩{v:,.0f}/{pack.unit}" if v >= 100 else f"₩{v:,.1f}/{pack.unit}".replace(".0/", "/")
+    return title, pack.label, per
+
+
+def _natural_key(text: str) -> list:
+    """숫자를 크기로 비교하는 정렬 키 ("30정" < "100정")"""
+    return [float(t) if i % 2 else t
+            for i, t in enumerate(re.split(r"(\d+(?:\.\d+)?)", text.replace(",", "").lower()))]
+
+
 IMAGE_LOOKUP_CACHE_PATH = Path(__file__).parent / "image_lookup_cache.json"
 
 
@@ -5544,6 +5691,7 @@ class App(tk.Tk):
     CARD_BG  = "#ffffff"
     ENTRY_BG = "#ffffff"
     BORDER   = "#cfd6e2"
+    SOLDOUT  = "#a3acba"
 
     # 결과창 썸네일
     THUMB_SIZE      = 48
@@ -5728,24 +5876,26 @@ class App(tk.Tk):
         tree_frame = tk.Frame(tab, bg=self.BG)
         tree_frame.pack(fill="both", expand=True, padx=20, pady=(0, 10))
 
-        cols = ("rank", "site", "name", "price", "unit_price", "maker", "stock")
+        # v14.0: 사진(#0) / 품명 / 용량 / 가격 / 가격/단위 / 플랫폼 / 품절여부
+        cols = ("name", "spec", "price", "per_unit", "site", "stock")
         self.tree = ttk.Treeview(tree_frame, columns=cols, show="headings", selectmode="browse",
                                  style="Results.Treeview")
-        self.tree.heading("#0", text="이미지")
+        self.tree.heading("#0", text="사진")
         self.tree.column("#0", width=self.THUMB_SIZE + 24, minwidth=self.THUMB_SIZE + 24,
                          stretch=False, anchor="center")
         self._col_headings = {
-            "rank": ("#", 40), "site": ("사이트", 100), "name": ("상품명", 320),
-            "price": ("가격", 100),
-            "unit_price": ("단가/규격", 110), "maker": ("제조사", 130), "stock": ("재고", 55),
+            "name": ("품명", 340), "spec": ("용량", 90), "price": ("가격", 90), "per_unit": ("가격/단위", 100),
+            "site": ("플랫폼", 100), "stock": ("품절여부", 72),
         }
         for col, (txt, w) in self._col_headings.items():
             self.tree.heading(col, text=txt, command=lambda c=col: self._sort_tree(c))
-            anchor = "center" if col in ("rank", "stock") else "e" if col == "price" else "w"
+            anchor = "w" if col == "name" else "e" if col in ("price", "per_unit") else "center"
             # v11.0: 상품명 열만 창 너비에 따라 늘고 줄며(최소 200px), 나머지 열은 폭 고정 —
             # 창이 좁으면 열을 짓눌러 글자를 자르는 대신 하단 가로 스크롤바로 이동
             self.tree.column(col, width=w, anchor=anchor, stretch=(col == "name"),
-                             minwidth=200 if col == "name" else 40)
+                             minwidth=180 if col == "name" else 40)
+
+        self.tree.tag_configure("soldout", foreground=self.SOLDOUT)
 
         self._add_scrollbars(tree_frame, self.tree)
 
@@ -6224,17 +6374,13 @@ class App(tk.Tk):
         for c, (base_txt, _) in self._col_headings.items():
             self.tree.heading(c, text=base_txt)
 
-        for rank, (idx, p) in enumerate(visible, 1):
-            stock_txt = "✓" if p.in_stock else "품절"
+        for idx, p in visible:
+            name, spec, per_unit = split_name_spec(p)
             price_txt = f"₩{p.price:,}" if p.price > 0 else "가격문의"
-            maker = p.extra_info.get("제조사", "")
-
-            iid = f"p_{idx}"
-            self.tree.insert("", "end", iid=iid, values=(
-                rank, p.site_name, p.name,
-                price_txt,
-                p.unit_price or "-", maker, stock_txt
-            ))
+            self.tree.insert("", "end", iid=f"p_{idx}",
+                             values=(name, spec, price_txt, per_unit, p.site_name,
+                                     "판매중" if p.in_stock else "품절"),
+                             tags=() if p.in_stock else ("soldout",))
         self._refresh_row_images()
 
         # 상태 바
@@ -6487,15 +6633,22 @@ class App(tk.Tk):
             self._sort_col = col
             self._sort_asc = True
 
-        num_cols = ("rank", "price")
         items = [(self.tree.set(k, col), k) for k in self.tree.get_children("")]
 
-        if col in num_cols:
+        if col == "price":
             def num_key(t):
                 digits = re.sub(r"[^\d]", "", t[0])
                 v = int(digits) if digits else (999999999 if self._sort_asc else -1)
                 return v
             items.sort(key=num_key, reverse=not self._sort_asc)
+        elif col == "per_unit":
+            # 단위가 같은 것끼리 모아 싼 순서로. 단위당 가격을 모르는 상품은 항상 맨 뒤
+            known = [t for t in items if t[0] != "-"]
+            known.sort(key=lambda t: float(re.sub(r"[^\d.]", "", t[0].split("/")[0])), reverse=not self._sort_asc)
+            known.sort(key=lambda t: t[0].split("/")[1])
+            items = known + [t for t in items if t[0] == "-"]
+        elif col == "spec":
+            items.sort(key=lambda t: _natural_key(t[0]), reverse=not self._sort_asc)
         else:
             items.sort(key=lambda t: t[0].lower(), reverse=not self._sort_asc)
 
@@ -6548,7 +6701,7 @@ class App(tk.Tk):
         self.tree.selection_set(row_id)
 
         # 클릭된 셀 값 추출
-        cols = ("rank", "site", "name", "price", "unit_price", "maker", "stock")
+        cols = self.tree["columns"]
         try:
             col_idx = int(col_id.replace("#", "")) - 1
         except ValueError:
